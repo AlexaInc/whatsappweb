@@ -92,9 +92,16 @@ the top of the list, while pinning a **pop-out** keeps the floating window on to
 `.github/workflows/deploy-pages.yml` builds the client and publishes it to
 GitHub Pages on every push to `main`.
 
-GitHub Pages serves static files only, so it hosts the UI; the baileys server
-still needs a host. The workflow supports pointing the UI at a separately
-hosted server:
+GitHub Pages serves static files only — and that is enough. When no API
+server answers, the UI automatically runs baileys-mod fully in the browser:
+`scripts/build-wa-bundle.mjs` bundles the client-side service
+(`client/src/wa/`) into `wa-bundle.js`, which the app lazy-loads only when a
+connection is needed. The WhatsApp session is stored in IndexedDB on the
+device, so soft reloads stay logged in without any server. This is the
+default for the Pages deployment (and for any static host).
+
+Optionally, the workflow can instead point the UI at a separately hosted
+server (server mode):
 
 1. Host the server (`npm start`) anywhere reachable over HTTPS and note its
    base URL, e.g. `https://api.example.com`.
@@ -112,9 +119,10 @@ hosted server:
   DNS-only (unproxied) records let GitHub provision HTTPS encryption for the
   domain automatically.
 
-Without `WA_API_BASE_URL`, the Pages deployment runs in a no-backend state:
-the complete UI is available in demo mode, and the login screen indicates
-that no server is reachable.
+Without `WA_API_BASE_URL`, the Pages deployment uses in-browser mode (no
+server): scan the QR code, chat, send media — everything runs locally in
+the tab, with the session kept in IndexedDB. Demo mode is also available
+from the login screen.
 
 ## API
 
@@ -165,6 +173,12 @@ client/
       PopoutManager.jsx  Floating draggable/resizable/pinnable chat windows
       QrLogin.jsx        QR + pairing-code login screen
       Avatar.jsx         Profile picture with initials fallback
+    wa/
+      browser-service.js In-browser baileys service (same event shapes as server/whatsapp.js)
+      idb-auth-state.js  IndexedDB-backed baileys auth state (session storage)
+      stubs/             Browser replacements for ws, url, async_hooks and Node-only modules
+scripts/
+  build-wa-bundle.mjs    esbuild bundling of client/src/wa → client/public/wa-bundle.js
 .github/workflows/deploy-pages.yml   Build and publish the UI to GitHub Pages
 ```
 
@@ -172,6 +186,9 @@ client/
 
 - One WhatsApp account per server process (`AUTH_DIR`); run separate
   instances with different `AUTH_DIR` values for multiple accounts.
+- In-browser mode keeps the WhatsApp connection in the open tab; closing it
+  disconnects (the IndexedDB session lets you reconnect without scanning a
+  QR code again).
 - Incoming call media is not played in the browser; signalling and
   accept/reject use the baileys-mod call APIs on the server.
 - History depends on WhatsApp history sync; older messages load on demand

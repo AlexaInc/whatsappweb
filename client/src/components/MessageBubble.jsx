@@ -1,9 +1,9 @@
-import { memo, useState } from 'react'
+import { memo, useEffect, useState } from 'react'
 import {
   Check, CheckCheck, Clock, Copy, Reply, MapPin, User, Users,
   FileText, Download, PhoneMissed, Ban, CalendarDays, Mic, Music2, Play, Pause, Eye, BarChart3,
 } from 'lucide-react'
-import { mediaUrl } from '../api'
+import { mediaUrl, resolveMediaUrl, hasMediaResolver } from '../api'
 import { cx, formatBytes, formatDuration, formatTime, splitRichText, colorFor } from '../utils'
 
 export function Ticks({ status, size = 15 }) {
@@ -60,13 +60,28 @@ function AudioPlayer({ src, seconds, ptt }) {
   )
 }
 
+function useResolvedMediaSrc(msg) {
+  const direct = msg.extra?.demoUrl || msg.extra?.previewUrl || ''
+  const [src, setSrc] = useState(() => direct || (hasMediaResolver() ? '' : mediaUrl(msg.jid, msg.id)))
+  useEffect(() => {
+    if (direct) { setSrc(direct); return undefined }
+    if (!hasMediaResolver()) { setSrc(mediaUrl(msg.jid, msg.id)); return undefined }
+    let alive = true
+    resolveMediaUrl(msg.jid, msg.id)
+      .then((u) => { if (alive) setSrc(u || '') })
+      .catch(() => { if (alive) setSrc('') })
+    return () => { alive = false }
+  }, [msg.jid, msg.id, direct])
+  return src
+}
+
 function MediaContent({ msg, onOpenImage }) {
-  const src = msg.extra?.demoUrl || msg.extra?.previewUrl || mediaUrl(msg.jid, msg.id)
+  const src = useResolvedMediaSrc(msg)
   const media = msg.media || {}
   switch (msg.kind) {
     case 'image':
       return (
-        <button type="button" className="media-image-btn" onClick={() => onOpenImage?.(src)}>
+        <button type="button" className="media-image-btn" onClick={() => src && onOpenImage?.(src)}>
           <img className="media-image" src={src} alt={media.caption || 'attachment'} loading="lazy" />
         </button>
       )
@@ -78,7 +93,9 @@ function MediaContent({ msg, onOpenImage }) {
       if (msg.extra?.emoji) return <div className="sticker-emoji">{msg.extra.emoji}</div>
       return <img className="media-sticker" src={src} alt="sticker" loading="lazy" />
     case 'document': {
-      const href = msg.extra?.demoUrl ? undefined : mediaUrl(msg.jid, msg.id, true)
+      const href = msg.extra?.demoUrl
+        ? undefined
+        : (src && src.startsWith('blob:') ? src : mediaUrl(msg.jid, msg.id, true))
       return (
         <div className="doc-card">
           <FileText size={34} className="doc-icon" />

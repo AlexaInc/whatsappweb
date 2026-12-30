@@ -1,9 +1,32 @@
-// API + WebSocket layer for the baileys-mod server (server/index.js).
-// All paths are relative: in production the Express server serves the built
-// client, in dev Vite proxies /api and /ws to :3001.
+// API + WebSocket layer for the baileys-mod server (server/index.js), plus
+// optional resolvers for the fully in-browser mode (wa-bundle.js, no server).
+//
+// Server mode: all paths are relative — the Express server serves the built
+// client in production, and Vite proxies /api + /ws in dev. A separately
+// hosted server can be targeted at build time with VITE_API_BASE_URL
+// (repo variable WA_API_BASE_URL), e.g. https://api.example.com.
+// Browser mode: when no server answers, the app lazy-loads wa-bundle.js and
+// registers media/avatar resolvers that decrypt locally (blob: URLs).
+
+export const API_BASE = String(import.meta.env?.VITE_API_BASE_URL || '').replace(/\/+$/, '')
+export const API_CONFIGURED = !!API_BASE
+
+const apiPath = (p) => (API_BASE ? `${API_BASE}${p}` : p)
+
+function wsEndpoint() {
+  if (API_BASE) {
+    try {
+      const u = new URL(API_BASE, location.href)
+      const proto = u.protocol === 'https:' || u.protocol === 'wss:' ? 'wss:' : 'ws:'
+      return `${proto}//${u.host}${u.pathname.replace(/\/+$/, '')}/ws`
+    } catch { /* fall through to same-origin */ }
+  }
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:'
+  return `${proto}//${location.host}/ws`
+}
 
 async function request(path, options = {}) {
-  const res = await fetch(path, {
+  const res = await fetch(apiPath(path), {
     headers: { 'Content-Type': 'application/json' },
     ...options,
   })
@@ -23,8 +46,7 @@ let wsClosedByUser = false
 
 function wsConnect() {
   if (wsClosedByUser) return
-  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:'
-  const url = `${proto}//${location.host}/ws`
+  const url = wsEndpoint()
   try {
     ws = new WebSocket(url)
   } catch {
@@ -63,7 +85,7 @@ export function subscribeEvents(handler) {
 }
 
 // ---------------------------------------------------------------------------
-// REST
+// REST (server mode)
 // ---------------------------------------------------------------------------
 
 export const api = {
@@ -103,17 +125,35 @@ export const api = {
 
 // media bytes (decrypted on the server via downloadMediaMessage)
 export const mediaUrl = (jid, msgId, download = false) =>
-  `/api/media/${encodeURIComponent(jid)}/${encodeURIComponent(msgId)}${download ? '?download=1' : ''}`
+  apiPath(`/api/media/${encodeURIComponent(jid)}/${encodeURIComponent(msgId)}${download ? '?download=1' : ''}`)
+
+// ---------------------------------------------------------------------------
+// Browser-mode resolvers (registered by the in-browser wa bundle)
+// ---------------------------------------------------------------------------
+
+let mediaResolver = null
+let avatarResolver = null
+
+export function setMediaResolver(fn) { mediaResolver = fn }
+export function setAvatarResolver(fn) { avatarResolver = fn; clearAvatarCache() }
+export function hasMediaResolver() { return !!mediaResolver }
+
+export async function resolveMediaUrl(jid, msgId) {
+  if (mediaResolver) return mediaResolver(jid, msgId)
+  return mediaUrl(jid, msgId)
+}
 
 // profile pictures, cached for the session
 const avatarCache = new Map()
 export function getAvatarUrl(jid) {
   if (!jid) return Promise.resolve(null)
   if (avatarCache.has(jid)) return avatarCache.get(jid)
-  const p = fetch(apiPath(`/api/avatar/${encodeURIComponent(jid)}`))
-    .then((r) => r.json())
-    .then((d) => d.url || null)
-    .catch(() => null)
+  const p = avatarResolver
+    ? Promise.resolve().then(() => avatarResolver(jid)).catch(() => null)
+    : fetch(apiPath(`/api/avatar/${encodeURIComponent(jid)}`))
+        .then((r) => r.json())
+        .then((d) => d.url || null)
+        .catch(() => null)
   avatarCache.set(jid, p)
   return p
 }

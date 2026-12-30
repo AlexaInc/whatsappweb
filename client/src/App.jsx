@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom'
 import {
   Loader2, Lock, MessageCircle, Phone, PhoneMissed, Pin, PictureInPicture2, Video, X,
 } from 'lucide-react'
-import { api, subscribeEvents, clearAvatarCache } from './api'
+import { api, subscribeEvents, clearAvatarCache, setMediaResolver, setAvatarResolver } from './api'
 import { buildDemoData } from './demo'
 import Avatar from './components/Avatar'
 import ChatList, { WaRail } from './components/ChatList'
@@ -46,6 +46,9 @@ export default function App() {
   // True when no baileys server answers at all (e.g. a static GitHub Pages
   // build with no VITE_API_BASE_URL configured) — shown on the login screen.
   const [backendDown, setBackendDown] = useState(false)
+  // 'server' = hosted baileys over REST/WS · 'browser' = baileys in-page
+  // (wa-bundle.js, IndexedDB session) when no server is reachable.
+  const [waMode, setWaMode] = useState(null)
   const [chatsById, setChatsById] = useState({})
   const [messagesByJid, setMessagesByJid] = useState({})
   const [selectedJid, setSelectedJid] = useState(() => loadJSON(LS_SELECTED, null))
@@ -68,6 +71,9 @@ export default function App() {
 
   const demoRef = useRef(demo)
   demoRef.current = demo
+  const waRef = useRef(null) // in-browser service instance (browser mode)
+  const waModeRef = useRef(null)
+  waModeRef.current = waMode
   const zRef = useRef(popouts.reduce((mx, p) => Math.max(mx, p.z || 0), 1000))
   const loadingOlderRef = useRef(new Set())
   const exhaustedRef = useRef(new Set())
@@ -165,7 +171,7 @@ export default function App() {
   }, [])
 
   const fetchChats = useCallback(() => {
-    if (demoRef.current) return
+    if (demoRef.current || waModeRef.current === 'browser') return
     api.chats()
       .then((list) => setChatsById((prev) => ({ ...prev, ...indexChats(list) })))
       .catch(() => {})
@@ -174,9 +180,13 @@ export default function App() {
   const ensureMessages = useCallback((jid) => {
     if (!jid || demoRef.current || fetchedRef.current.has(jid)) return
     fetchedRef.current.add(jid)
-    api.messages(jid, { limit: 50 })
-      .then((msgs) => mergeMessages(jid, msgs))
-      .catch(() => fetchedRef.current.delete(jid))
+    if (waRef.current) {
+      waRef.current.getMessages(jid, { limit: 50 }).then((msgs) => mergeMessages(jid, msgs)).catch(() => fetchedRef.current.delete(jid))
+    } else {
+      api.messages(jid, { limit: 50 })
+        .then((msgs) => mergeMessages(jid, msgs))
+        .catch(() => fetchedRef.current.delete(jid))
+    }
   }, [mergeMessages])
 
   // -------------------------------------------------------------------------
@@ -291,21 +301,51 @@ export default function App() {
 
   useEffect(() => {
     if (demo) return undefined
-    const unsub = subscribeEvents(handleEvent)
-    fetchChats()
-    // Probe once: on a static host (GitHub Pages) /api/status 404s — surface
-    // that on the login screen instead of waiting for a QR forever.
+    // 1) Try the hosted server (REST probe). If it answers → server mode.
+    // 2) Otherwise run baileys fully in-browser (wa-bundle.js) — the site
+    //    then works stand-alone on any static host with the session kept
+    //    in IndexedDB on this device.
     let alive = true
+    let unsub = null
+    const startBrowserMode = async () => {
+      try {
+        // Resolve against the page URL (not this module's /assets/ path):
+        // wa-bundle.js sits next to index.html at the site root.
+        const bundleUrl = new URL('wa-bundle.js', document.baseURI).href
+        const mod = await import(
+          /* @vite-ignore */ bundleUrl
+        )
+        const create = mod.createBrowserWhatsApp || mod.default?.createBrowserWhatsApp
+        if (!create) throw new Error('wa bundle missing createBrowserWhatsApp')
+        const wa = create(handleEvent)
+        waRef.current = wa
+        setMediaResolver((jid, id) => wa.downloadMediaUrl(jid, id))
+        setAvatarResolver((jid) => wa.getAvatarUrl(jid))
+        setWaMode('browser')
+        setBackendDown(false)
+        await wa.connect()
+      } catch (err) {
+        if (alive) setBackendDown(true)
+        console.error('[wa] in-browser mode failed:', err)
+      }
+    }
     api.status()
-      .then((s) => { if (alive) { setBackendDown(false); if (s) setWaStatus((p) => ({ ...p, ...s })) } })
-      .catch(() => { if (alive) setBackendDown(true) })
-    return () => { alive = false; unsub() }
+      .then((s) => {
+        if (!alive) return
+        setBackendDown(false)
+        if (s) setWaStatus((p) => ({ ...p, ...s }))
+        setWaMode('server')
+        unsub = subscribeEvents(handleEvent)
+        fetchChats()
+      })
+      .catch(() => { if (alive) startBrowserMode() })
+    return () => { alive = false; unsub?.() }
   }, [demo, handleEvent, fetchChats])
 
   // selected chat: subscribe presence + fetch history slice
   useEffect(() => {
     if (!selectedJid) return
-    if (!demo) api.subscribePresence(selectedJid)
+    if (!demo && !waRef.current) api.subscribePresence(selectedJid)
     ensureMessages(selectedJid)
   }, [selectedJid, demo, ensureMessages])
 
@@ -368,7 +408,10 @@ export default function App() {
       scheduleDemoReply(jid)
       return
     }
-    api.sendText(jid, text, quotedMsg?.id)
+    ;(waRef.current
+      ? waRef.current.sendText(jid, text, quotedMsg?.id)
+      : api.sendText(jid, text, quotedMsg?.id)
+    )
       .then((real) => replaceTemp(jid, temp.id, real))
       .catch((e) => {
         patchMessage(jid, temp.id, { status: 0 })
@@ -404,7 +447,10 @@ export default function App() {
       return
     }
     const { previewUrl: _omit, fakeDuration: _fd, ...rest } = payload
-    api.sendMedia({ jid, ...rest })
+    ;(waRef.current
+      ? waRef.current.sendMedia(jid, rest)
+      : api.sendMedia({ jid, ...rest })
+    )
       .then((real) => replaceTemp(jid, temp.id, real))
       .catch((e) => {
         patchMessage(jid, temp.id, { status: 0 })
@@ -414,7 +460,8 @@ export default function App() {
 
   const onPresence = useCallback((jid, type) => {
     if (demoRef.current) return
-    api.presence(jid, type)
+    if (waRef.current) waRef.current.setPresence(jid, type)
+    else api.presence(jid, type)
   }, [])
 
   const onMarkRead = useCallback((jid, ids) => {
@@ -424,7 +471,10 @@ export default function App() {
       if (!c || !c.unreadCount) return prev
       return { ...prev, [jid]: { ...c, unreadCount: 0 } }
     })
-    if (!demoRef.current) api.markRead(jid, ids)
+    if (!demoRef.current) {
+      if (waRef.current) waRef.current.markRead(jid, ids)
+      else api.markRead(jid, ids)
+    }
   }, [])
 
   const loadOlder = useCallback((jid) => {
@@ -432,8 +482,10 @@ export default function App() {
     if (loadingOlderRef.current.has(jid) || exhaustedRef.current.has(jid)) return
     loadingOlderRef.current.add(jid)
     setLoadingOlderMap((m) => ({ ...m, [jid]: true }))
-    api.loadHistory(jid, 50)
-      .then((res) => {
+    ;(waRef.current
+      ? waRef.current.loadOlderHistory(jid, 50)
+      : api.loadHistory(jid, 50)
+    ).then((res) => {
         if (res?.messages?.length) mergeMessages(jid, res.messages)
         if (!res?.fetched) exhaustedRef.current.add(jid)
       })
@@ -578,7 +630,8 @@ export default function App() {
   const handleLogout = useCallback(async () => {
     if (demoRef.current) { exitDemo(); return }
     try {
-      await api.logout()
+      if (waRef.current) await waRef.current.logout()
+      else await api.logout()
       clearAvatarCache()
       fetchedRef.current.clear()
       setChatsById({})
@@ -609,7 +662,9 @@ export default function App() {
       setSelectedJid(jid)
       return
     }
-    const res = await api.resolvePhone(digits)
+    const res = waRef.current
+      ? await waRef.current.resolvePhone(digits)
+      : await api.resolvePhone(digits)
     if (!res.exists) throw new Error('That number is not on WhatsApp')
     const jid = res.jid
     setChatsById((prev) => prev[jid] || {
@@ -641,8 +696,8 @@ export default function App() {
           backendDown={backendDown}
           demo={demo}
           onDemo={enterDemo}
-          onPairing={(phone) => api.requestPairing(phone)}
-          onReconnect={() => api.reconnect()}
+          onPairing={(phone) => (waRef.current ? waRef.current.requestPairing(phone) : api.requestPairing(phone))}
+          onReconnect={() => (waRef.current ? waRef.current.reconnectNow() : api.reconnect())}
         />
         <Toasts toasts={toasts} />
       </>
@@ -813,7 +868,7 @@ export default function App() {
             title="Reject call"
             onClick={async () => {
               setCallInfo(null)
-              if (!demo) { try { await api.call('reject', { callId: callInfo.id, from: callInfo.from }) } catch {} }
+              if (!demo) { try { await (waRef.current ? waRef.current.rejectCall(callInfo.id, callInfo.from) : api.call('reject', { callId: callInfo.id, from: callInfo.from })) } catch {} }
             }}
           >
             <PhoneMissed size={19} />
@@ -826,7 +881,7 @@ export default function App() {
               setCallInfo(null)
               if (!demo) {
                 try {
-                  await api.call('accept', { callId: callInfo.id, from: callInfo.from, isVideo: callInfo.isVideo })
+                  await (waRef.current ? waRef.current.acceptCall(callInfo.id, callInfo.from, callInfo.isVideo) : api.call('accept', { callId: callInfo.id, from: callInfo.from, isVideo: callInfo.isVideo }))
                   notify('Call answered via baileys-mod — media streaming runs on the server (see baileys-mod CALLS.md); this browser UI does not play call audio yet.')
                 } catch (e) { notify(`Could not accept call: ${e.message}`) }
               }

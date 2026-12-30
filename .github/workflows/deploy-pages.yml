@@ -4,11 +4,13 @@ name: Deploy to GitHub Pages
 # main. Custom domain: waweb.alexa.dpdns.org (see client/public/CNAME,
 # which Vite copies into the published root).
 #
-# NOTE: GitHub Pages is static hosting — it serves this UI only. The
-# baileys-mod server (server/) cannot run there. To get live QR login on
-# this domain, host the server somewhere else (VPS, home server, tunnel…)
-# and set the repository variable WA_API_BASE_URL to its URL, e.g.
-# https://api.alexa.dpdns.org — then re-run this workflow.
+# NOTE: GitHub Pages is static hosting. By default the site needs no
+# server at all: when no API server answers, the UI lazy-loads
+# wa-bundle.js and runs baileys-mod fully in the browser (session kept
+# in IndexedDB on the device). Optionally, host the server/
+# (VPS, home server, tunnel…) and set the repository variable
+# WA_API_BASE_URL to its URL, e.g. https://api.example.com — the UI
+# then uses that server instead. Re-run this workflow after changing it.
 
 on:
   push:
