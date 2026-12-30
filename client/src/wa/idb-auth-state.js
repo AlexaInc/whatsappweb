@@ -12,17 +12,35 @@ const DB_NAME = 'waweb-auth-db'
 const DB_VERSION = 1
 const STORE = 'kv'
 
+// One shared connection for the page lifetime. Opening/closing per
+// operation is slow and — worse — lets concurrent writes (baileys fires
+// creds.update without awaiting saveCreds) complete OUT OF ORDER, so a
+// stale creds snapshot could overwrite the just-registered one and every
+// reconnect after pairing would present dead credentials. All writes are
+// funneled through a promise queue to land in call order.
+let dbPromise = null
+let writeChain = Promise.resolve()
+
 function openDB() {
-  return new Promise((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, DB_VERSION)
-    req.onupgradeneeded = () => {
-      const db = req.result
-      if (!db.objectStoreNames.contains(STORE)) db.createObjectStore(STORE, { keyPath: 'k' })
-    }
-    req.onsuccess = () => resolve(req.result)
-    req.onerror = () => reject(req.error)
-    req.onblocked = () => reject(new Error('IndexedDB blocked'))
-  })
+  if (!dbPromise) {
+    dbPromise = new Promise((resolve, reject) => {
+      const req = indexedDB.open(DB_NAME, DB_VERSION)
+      req.onupgradeneeded = () => {
+        const db = req.result
+        if (!db.objectStoreNames.contains(STORE)) db.createObjectStore(STORE, { keyPath: 'k' })
+      }
+      req.onsuccess = () => resolve(req.result)
+      req.onerror = () => { dbPromise = null; reject(req.error) }
+      req.onblocked = () => { dbPromise = null; reject(new Error('IndexedDB blocked')) }
+    })
+  }
+  return dbPromise
+}
+
+function enqueueWrite(task) {
+  const run = writeChain.then(task)
+  writeChain = run.catch(() => {})
+  return run
 }
 
 async function idbGet(k) {
@@ -32,57 +50,25 @@ async function idbGet(k) {
     const rq = tx.objectStore(STORE).get(k)
     rq.onsuccess = () => resolve(rq.result ? rq.result.v : undefined)
     rq.onerror = () => reject(rq.error)
-    tx.oncomplete = () => db.close()
+    tx.onerror = () => reject(tx.error)
   })
 }
 
-async function idbPut(k, v) {
-  const db = await openDB()
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE, 'readwrite')
-    tx.objectStore(STORE).put({ k, v })
-    tx.oncomplete = () => {
-      db.close()
-      resolve()
-    }
-    tx.onerror = () => {
-      db.close()
-      reject(tx.error)
-    }
+function idbRunWrite(mode) {
+  return enqueueWrite(async () => {
+    const db = await openDB()
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE, 'readwrite')
+      tx.objectStore(STORE)[mode.op](mode.arg === undefined ? undefined : mode.arg)
+      tx.oncomplete = () => resolve()
+      tx.onerror = () => reject(tx.error)
+    })
   })
 }
 
-async function idbDel(k) {
-  const db = await openDB()
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE, 'readwrite')
-    tx.objectStore(STORE).delete(k)
-    tx.oncomplete = () => {
-      db.close()
-      resolve()
-    }
-    tx.onerror = () => {
-      db.close()
-      reject(tx.error)
-    }
-  })
-}
-
-async function idbClear() {
-  const db = await openDB()
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE, 'readwrite')
-    tx.objectStore(STORE).clear()
-    tx.oncomplete = () => {
-      db.close()
-      resolve()
-    }
-    tx.onerror = () => {
-      db.close()
-      reject(tx.error)
-    }
-  })
-}
+const idbPut = (k, v) => idbRunWrite({ op: 'put', arg: { k, v } })
+const idbDel = (k) => idbRunWrite({ op: 'delete', arg: k })
+const idbClear = () => idbRunWrite({ op: 'clear' })
 
 // ---------------------------------------------------------------------------
 // serialization (Buffer ⇄ base64-tagged plain objects)

@@ -12,6 +12,7 @@ import { DisconnectReason } from '@alexainc/baileys-mod/lib/Types/index.js'
 import { initAuthCreds, makeCacheableSignalKeyStore } from '@alexainc/baileys-mod/lib/Utils/auth-utils.js'
 import { makeInMemoryStore } from '@alexainc/baileys-mod/lib/Store/make-in-memory-store.js'
 import { downloadMediaMessage } from '@alexainc/baileys-mod/lib/Utils/messages.js'
+import { fetchLatestBaileysVersion } from '@alexainc/baileys-mod/lib/Utils/generics.js'
 import { createBrowserAuthState } from './idb-auth-state.js'
 import storePkg from '../../../server/store.js'
 
@@ -44,6 +45,20 @@ function debounce(fn, ms) {
 }
 
 const AVATAR_TTL_MS = 10 * 60 * 1000
+
+// Latest WhatsApp protocol version, fetched once per page load (as
+// alexa-v3 and server mode do). The fork's bundled default version goes
+// stale, and WhatsApp closes post-login connections presenting it —
+// surfacing as endless "connection closed — reconnecting" loops.
+let waVersionPromise = null
+function latestWaVersion() {
+  if (!waVersionPromise) {
+    waVersionPromise = fetchLatestBaileysVersion()
+      .then((r) => r?.version || null)
+      .catch(() => null)
+  }
+  return waVersionPromise
+}
 
 export class BrowserWhatsApp {
   constructor(onEvent) {
@@ -144,7 +159,10 @@ export class BrowserWhatsApp {
       })
       this.store = makeInMemoryStore({ logger: fakeLogger })
 
+      const version = await latestWaVersion()
+
       const sock = makeWASocket({
+        ...(version ? { version } : {}),
         logger: fakeLogger,
         printQRInTerminal: false,
         browser: ['WhatsAppWebClone', 'Chrome', '1.0.0'],
@@ -156,8 +174,19 @@ export class BrowserWhatsApp {
           const list = messageListOf(this.store, key.remoteJid)
           return list?.get?.(key.id)
         },
-        syncFullHistory: true,
+        // No full-history sync in the browser: the post-login sync storm
+        // (pure-JS crypto) can stall the tab longer than the keepalive
+        // tolerance and get the connection killed. History loads on
+        // demand instead (loadOlderHistory via fetchMessageHistory).
+        syncFullHistory: false,
         markOnlineOnConnect: false,
+        // alexa-v3's proven tolerances: the pure-JS in-browser handshake
+        // needs a long connect timeout, and a 5s keepalive ping (10s of
+        // silence tolerated) survives stalls that kill the 30s default
+        // (35s tolerance, but only ~5s of margin after each ping).
+        connectTimeoutMs: 120000,
+        defaultQueryTimeoutMs: 90000,
+        keepAliveIntervalMs: 5000,
       })
       this.sock = sock
       this.store.bind(sock.ev)
@@ -225,13 +254,21 @@ export class BrowserWhatsApp {
       if (connection === 'close') {
         const statusCode = lastDisconnect?.error?.output?.statusCode
         const loggedOut = statusCode === DisconnectReason.loggedOut || statusCode === 401
-        this.state.lastError = lastDisconnect?.error?.message || 'connection closed'
+        const errMsg = lastDisconnect?.error?.message || 'connection closed'
+        this.state.lastError = statusCode ? `${errMsg} (${statusCode})` : errMsg
         this.state.connection = loggedOut ? 'loggedOut' : 'close'
         this.state.qrDataUrl = null
         this.state.me = null
         this.emitConnection()
         this.teardownSocket()
-        if (!loggedOut && !this.stopping) this.scheduleReconnect()
+        if (loggedOut) {
+          // Dead session (device unlinked on the phone): wipe the stored
+          // creds so the next login starts clean — mirrors alexa-v3
+          // deleting its auth folder on 401.
+          try { await this.auth?.clear?.() } catch {}
+        } else if (!this.stopping) {
+          this.scheduleReconnect()
+        }
       }
     })
 
