@@ -87,6 +87,7 @@ export class BrowserWhatsApp {
     this.reconnectTimer = null
     this.restartTimer = null
     this.connectPromise = null
+    this.closesWithoutOpen = 0 // consecutive closes before ever reaching 'open'
     this.presences = new Map()
     this.reactions = new Map()
     this.avatarCache = new Map()
@@ -313,6 +314,7 @@ export class BrowserWhatsApp {
       if (qr) await this.handleQr(qr)
 
       if (connection === 'open') {
+        this.closesWithoutOpen = 0
         this.state.connection = 'open'
         this.state.qrString = null
         this.state.qrDataUrl = null
@@ -355,7 +357,20 @@ export class BrowserWhatsApp {
           // deleting its auth folder on 401.
           try { await this.auth?.clear?.() } catch {}
         } else if (!this.stopping) {
-          this.scheduleReconnect()
+          this.closesWithoutOpen++
+          if (this.closesWithoutOpen >= 5) {
+            // The saved session repeatedly fails to complete a handshake
+            // (never reaches open) — assume it's corrupt/poisoned: wipe
+            // it and fall back to a fresh QR login instead of looping
+            // on "connection closed — reconnecting" forever.
+            this.closesWithoutOpen = 0
+            this.state.lastError =
+              'Saved WhatsApp session appears invalid — it was cleared. Please scan the QR code to link again.'
+            try { await this.auth?.clear?.() } catch {}
+            this.connect()
+          } else {
+            this.scheduleReconnect()
+          }
         }
       }
 
@@ -560,6 +575,45 @@ export class BrowserWhatsApp {
     this.stopping = true
     clearTimeout(this.reconnectTimer)
     this.teardownSocket()
+  }
+
+  // Forget the locally stored session (IndexedDB) and start over with a
+  // fresh QR login — without asking WhatsApp to unlink the device. The
+  // manual recovery path for a corrupted/stale saved session.
+  async resetSession() {
+    this.stopping = true
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer)
+      this.reconnectTimer = null
+    }
+    this.teardownSocket()
+    try { await this.auth?.clear?.() } catch {}
+    if (!this.auth) {
+      try {
+        const fresh = await createBrowserAuthState({
+          initAuthCreds,
+          makeCacheableSignalKeyStore,
+          logger: fakeLogger,
+        })
+        await fresh.clear()
+      } catch {}
+    }
+    this.auth = null
+    this.store = null
+    this.closesWithoutOpen = 0
+    this.presences.clear()
+    this.reactions.clear()
+    this.avatarCache.clear()
+    this.clearMediaUrls()
+    this.state = {
+      connection: 'connecting', qrString: null, qrDataUrl: null,
+      pairingCode: null, me: null,
+      lastError: 'Saved session cleared — scan the QR code to link again.',
+    }
+    this.emitConnection()
+    this.emit({ type: 'chats', chats: [] })
+    this.stopping = false
+    this.connect()
   }
 
   async logout() {

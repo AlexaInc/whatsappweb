@@ -1,6 +1,6 @@
 node_modules/
 client/dist/
-client/public/wa-bundle.js
+client/public/wa-bundle*.js
 auth_info/
 .env
 *.log

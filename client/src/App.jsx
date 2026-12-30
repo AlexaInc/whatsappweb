@@ -10,6 +10,7 @@ import ChatList, { WaRail } from './components/ChatList'
 import ChatView, { ChatHeader } from './components/ChatView'
 import PopoutManager, { subtitleForChat } from './components/PopoutManager'
 import QrLogin from './components/QrLogin'
+import { WA_BUNDLE_FILE } from './wa/bundle-version.js'
 import { cx, nowSec, uid, userPart } from './utils'
 
 const LS_POPOUTS = 'wa-popouts-v1'
@@ -74,6 +75,8 @@ export default function App() {
   const waRef = useRef(null) // in-browser service instance (browser mode)
   const waModeRef = useRef(null)
   waModeRef.current = waMode
+  const browserStartRef = useRef(false)
+  const startBrowserModeRef = useRef(null)
   const zRef = useRef(popouts.reduce((mx, p) => Math.max(mx, p.z || 0), 1000))
   const loadingOlderRef = useRef(new Set())
   const exhaustedRef = useRef(new Set())
@@ -308,13 +311,21 @@ export default function App() {
     let alive = true
     let unsub = null
     const startBrowserMode = async () => {
+      if (browserStartRef.current || waRef.current) return
+      browserStartRef.current = true
       try {
         // Resolve against the page URL (not this module's /assets/ path):
-        // wa-bundle.js sits next to index.html at the site root.
-        const bundleUrl = new URL('wa-bundle.js', document.baseURI).href
-        const mod = await import(
-          /* @vite-ignore */ bundleUrl
-        )
+        // the wa bundle sits next to index.html at the site root. Its
+        // filename carries a content hash (scripts/build-wa-bundle.mjs)
+        // so deploys never serve a stale cached copy.
+        const loadMod = (file) =>
+          import(/* @vite-ignore */ new URL(file, document.baseURI).href)
+        let mod
+        try {
+          mod = await loadMod(WA_BUNDLE_FILE)
+        } catch {
+          mod = await loadMod('wa-bundle.js') // dev fallback (unhashed build)
+        }
         const create = mod.createBrowserWhatsApp || mod.default?.createBrowserWhatsApp
         if (!create) throw new Error('wa bundle missing createBrowserWhatsApp')
         const wa = create(handleEvent)
@@ -325,10 +336,18 @@ export default function App() {
         setBackendDown(false)
         await wa.connect()
       } catch (err) {
-        if (alive) setBackendDown(true)
+        browserStartRef.current = false
+        if (alive) {
+          setBackendDown(true)
+          setWaStatus((s) => ({
+            ...s,
+            lastError: `In-browser WhatsApp failed to start: ${err?.message || err}`,
+          }))
+        }
         console.error('[wa] in-browser mode failed:', err)
       }
     }
+    startBrowserModeRef.current = startBrowserMode
     api.status()
       .then((s) => {
         if (!alive) return
@@ -627,6 +646,29 @@ export default function App() {
     if (demoRef.current) exitDemo(); else enterDemo()
   }, [enterDemo, exitDemo])
 
+  // Wipe the saved WhatsApp session (IndexedDB) and start over with a
+  // fresh QR — the recovery path when stored creds are corrupted/stale
+  // and every reconnect gets closed. Unlike logout this does not ask
+  // WhatsApp to unlink; it just forgets the local session.
+  const handleResetSession = useCallback(async () => {
+    fetchedRef.current.clear()
+    setChatsById({})
+    setMessagesByJid({})
+    setPopouts([])
+    setSelectedJid(null)
+    setPresenceByJid({})
+    clearAvatarCache()
+    if (waRef.current) {
+      await waRef.current.resetSession()
+    } else if (waModeRef.current === 'browser') {
+      browserStartRef.current = false
+      await startBrowserModeRef.current?.()
+    } else {
+      try { await api.logout() } catch {}
+    }
+    notify('Saved session reset — scan the QR code to link again')
+  }, [notify])
+
   const handleLogout = useCallback(async () => {
     if (demoRef.current) { exitDemo(); return }
     try {
@@ -698,6 +740,7 @@ export default function App() {
           onDemo={enterDemo}
           onPairing={(phone) => (waRef.current ? waRef.current.requestPairing(phone) : api.requestPairing(phone))}
           onReconnect={() => (waRef.current ? waRef.current.reconnectNow() : api.reconnect())}
+          onResetSession={handleResetSession}
         />
         <Toasts toasts={toasts} />
       </>
@@ -739,6 +782,7 @@ export default function App() {
             <Loader2 size={15} className="spin" />
             {waStatus.connection === 'close' ? 'Connection closed — reconnecting to WhatsApp…' : 'Connecting to WhatsApp…'}
             <button type="button" onClick={enterDemo}>or open demo</button>
+            <button type="button" onClick={handleResetSession}>reset session</button>
           </div>
         )}
         {selectedChat ? (

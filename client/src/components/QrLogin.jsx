@@ -6,7 +6,7 @@ import { cx } from '../utils'
  * WhatsApp Web login screen: QR scan (primary, fed live from baileys-mod's
  * connection.update events) with a phone-pairing-code alternative tab.
  */
-export default function QrLogin({ status, backendDown = false, demo, onDemo, onPairing, onReconnect }) {
+export default function QrLogin({ status, backendDown = false, demo, onDemo, onPairing, onReconnect, onResetSession }) {
   const [tab, setTab] = useState('qr')
   const [phone, setPhone] = useState('')
   const [pairCode, setPairCode] = useState('')
@@ -44,18 +44,17 @@ export default function QrLogin({ status, backendDown = false, demo, onDemo, onP
             <li>Tap <b>Link a device</b> and scan this QR code</li>
           </ol>
           <p className="qr-note">
-            The connection is handled by <code>@alexainc/baileys-mod</code> running on the
-            server next to this page — exactly like the alexa-v3 bot’s login, except the
-            QR is rendered here in your browser.
+            The connection is handled by <code>@alexainc/baileys-mod</code> running right here
+            in your browser (no server needed) — exactly like the alexa-v3 bot’s login,
+            except the QR is rendered on this page.
           </p>
 
           {backendDown && (
             <div className="form-error" style={{ marginTop: 14 }}>
-              ⚠️ No baileys server is reachable from this deployment. This page is
-              served statically (GitHub Pages), which cannot run the WhatsApp
-              connection — open <b>demo mode</b> below to explore the UI, or run
-              the server (<code>npm start</code>) and point this build at it with
-              the <code>WA_API_BASE_URL</code> repository variable.
+              ⚠️ WhatsApp couldn't start in this browser. Hard-refresh the page
+              (Ctrl+Shift+R), try the session reset below, or open <b>demo mode</b>.
+              (A <code>/api/status 404</code> in the console is expected on static
+              hosting — it's just the unused-server probe.)
             </div>
           )}
 
@@ -105,6 +104,11 @@ export default function QrLogin({ status, backendDown = false, demo, onDemo, onP
           <button type="button" className="demo-btn" onClick={onDemo}>
             <Sparkles size={16} /> Explore demo mode first (no phone needed)
           </button>
+          {onResetSession && (
+            <button type="button" className="demo-btn" onClick={onResetSession}>
+              Trouble logging in? Reset saved WhatsApp session
+            </button>
+          )}
           {loggedOut && (
             <button type="button" className="demo-btn" onClick={onReconnect}>
               <RefreshCw size={16} /> Show a new QR code
