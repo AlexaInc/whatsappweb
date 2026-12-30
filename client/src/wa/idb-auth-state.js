@@ -143,5 +143,11 @@ export async function createBrowserAuthState({ initAuthCreds, makeCacheableSigna
     keys,
     saveCreds,
     clear: idbClear,
+    // Was there a persisted session before this load? Drives the
+    // first-login (minimal pairing socket) vs normal flow split.
+    hadSavedCreds: savedCreds !== undefined,
+    // Resolves once every queued write has landed — call before
+    // re-reading creds for a restart (e.g. right after pairing).
+    flushWrites: () => writeChain,
   }
 }

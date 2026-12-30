@@ -4,6 +4,15 @@
 //
 // It emits exactly the same event shapes as server/whatsapp.js so the React
 // app can treat both transports identically.
+//
+// Connection lifecycle mirrors alexa-v3's proven flow
+// (startWhatsAppConnection in AlexaInc/alexa-v3):
+//  - First-ever login uses a minimal pairing socket (creds only, no keys
+//    store). On open it is discarded and the connection restarts into the
+//    normal full-config flow with creds re-read from storage.
+//  - A fresh pairing surfaces as `isNewLogin` on connection.update (the
+//    server expects a restart with the registered creds) — we restart.
+//  - Any other close restarts after 5s; 401 wipes the stored session.
 
 import { Buffer } from 'buffer'
 import QRCode from 'qrcode'
@@ -76,6 +85,8 @@ export class BrowserWhatsApp {
     }
     this.stopping = false
     this.reconnectTimer = null
+    this.restartTimer = null
+    this.connectPromise = null
     this.presences = new Map()
     this.reactions = new Map()
     this.avatarCache = new Map()
@@ -145,9 +156,40 @@ export class BrowserWhatsApp {
     })
   }
 
+  async handleQr(qr) {
+    this.state.qrString = qr
+    this.state.connection = 'qr'
+    try {
+      this.state.qrDataUrl = await QRCode.toDataURL(qr, { width: 320, margin: 1 })
+    } catch {
+      // No canvas available (embedded webviews, tests): fall back to an
+      // SVG data URI, which the qrcode lib renders in pure JS.
+      try {
+        const svg = await QRCode.toString(qr, { type: 'svg', margin: 1 })
+        this.state.qrDataUrl = `data:image/svg+xml;base64,${btoa(unescape(encodeURIComponent(svg)))}`
+      } catch {
+        this.state.qrDataUrl = null
+      }
+    }
+    this.emitConnection()
+  }
+
   // -------------------------------------------------------------- lifecycle
   async connect() {
+    if (this.connectPromise) return this.connectPromise
     if (this.sock || this.stopping) return
+    this.connectPromise = this._connect()
+      .catch(() => {})
+      .finally(() => { this.connectPromise = null })
+    return this.connectPromise
+  }
+
+  async _connect() {
+    if (this.sock || this.stopping) return
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer)
+      this.reconnectTimer = null
+    }
     this.state.connection = 'connecting'
     this.emitConnection()
 
@@ -158,6 +200,22 @@ export class BrowserWhatsApp {
         logger: fakeLogger,
       })
       this.store = makeInMemoryStore({ logger: fakeLogger })
+
+      if (!this.auth.hadSavedCreds) {
+        // First-ever login: minimal pairing socket (creds only, no keys
+        // store) — exactly like alexa-v3's first-time QR flow. It exists
+        // only to get the device paired and creds persisted; on open it
+        // is discarded and replaced by the full-config socket below.
+        const sock = makeWASocket({
+          logger: fakeLogger,
+          printQRInTerminal: false,
+          browser: ['WhatsAppWebClone', 'Chrome', '1.0.0'],
+          auth: { creds: this.auth.creds },
+        })
+        this.sock = sock
+        this.bindFirstLoginEvents(sock, this.auth.saveCreds)
+        return
+      }
 
       const version = await latestWaVersion()
 
@@ -199,30 +257,60 @@ export class BrowserWhatsApp {
     }
   }
 
-  bindEvents(sock, saveCreds) {
+  // First-login pairing socket events (alexa-v3 first-time flow): render
+  // QRs, and on open discard this socket and restart into the normal
+  // full-config connection with creds re-read from storage.
+  bindFirstLoginEvents(sock, saveCreds) {
     sock.ev.on('creds.update', saveCreds)
 
     sock.ev.on('connection.update', async (update) => {
       if (this.sock && this.sock !== sock) return // stale socket
       const { connection, lastDisconnect, qr } = update
 
-      if (qr) {
-        this.state.qrString = qr
-        this.state.connection = 'qr'
-        try {
-          this.state.qrDataUrl = await QRCode.toDataURL(qr, { width: 320, margin: 1 })
-        } catch {
-          // No canvas available (embedded webviews, tests): fall back to an
-          // SVG data URI, which the qrcode lib renders in pure JS.
-          try {
-            const svg = await QRCode.toString(qr, { type: 'svg', margin: 1 })
-            this.state.qrDataUrl = `data:image/svg+xml;base64,${btoa(unescape(encodeURIComponent(svg)))}`
-          } catch {
-            this.state.qrDataUrl = null
-          }
-        }
-        this.emitConnection()
+      if (qr) await this.handleQr(qr)
+
+      if (connection === 'open') {
+        // Pairing finished — the server expects a restart with the
+        // registered creds. Flush pending creds writes so the next
+        // socket reads the completed registration, drop this socket,
+        // and reconnect (now via the normal full-config flow).
+        try { await this.auth?.flushWrites?.() } catch {}
+        this.teardownSocket()
+        this.connect()
       }
+
+      if (connection === 'close') {
+        const statusCode = lastDisconnect?.error?.output?.statusCode
+        const loggedOut = statusCode === DisconnectReason.loggedOut || statusCode === 401
+        const errMsg = lastDisconnect?.error?.message || 'connection closed'
+        this.state.lastError = statusCode ? `${errMsg} (${statusCode})` : errMsg
+        this.state.connection = loggedOut ? 'loggedOut' : 'close'
+        this.state.qrDataUrl = null
+        this.state.me = null
+        this.emitConnection()
+        this.teardownSocket()
+        if (loggedOut) {
+          // Dead session: wipe stored creds and restart clean (fresh
+          // QR), like alexa-v3 deleting its auth folder on 401.
+          try { await this.auth?.clear?.() } catch {}
+          if (!this.stopping) this.connect()
+        } else if (!this.stopping) {
+          // Retry via the normal entry point — it re-evaluates whether a
+          // saved session now exists (alexa-v3 does the same).
+          this.scheduleReconnect()
+        }
+      }
+    })
+  }
+
+  bindEvents(sock, saveCreds) {
+    sock.ev.on('creds.update', saveCreds)
+
+    sock.ev.on('connection.update', async (update) => {
+      if (this.sock && this.sock !== sock) return // stale socket
+      const { connection, lastDisconnect, qr, isNewLogin } = update
+
+      if (qr) await this.handleQr(qr)
 
       if (connection === 'open') {
         this.state.connection = 'open'
@@ -269,6 +357,15 @@ export class BrowserWhatsApp {
         } else if (!this.stopping) {
           this.scheduleReconnect()
         }
+      }
+
+      if (isNewLogin) {
+        // Fresh pairing just completed on this socket (pair-success):
+        // WhatsApp expects a restart with the registered creds, exactly
+        // as alexa-v3 restarts here. The replacement socket loads creds
+        // from storage and does not re-flag a new login, so this fires
+        // once per pairing.
+        this.scheduleRestart(5000)
       }
     })
 
@@ -362,17 +459,18 @@ export class BrowserWhatsApp {
       const items = Array.isArray(payload) ? payload : payload?.reactions || []
       for (const r of items) {
         const key = r.key || {}
+        const jid = normalizeJid(key.remoteJid || '')
         const targetId = key.id
+        if (!jid || !targetId) continue
         const sender = normalizeJid(r.participant || key.participant || '')
         const emoji = r.reaction?.text || ''
-        if (!targetId || !sender) continue
         if (!this.reactions.has(targetId)) this.reactions.set(targetId, new Map())
         const m = this.reactions.get(targetId)
         if (emoji) m.set(sender, emoji); else m.delete(sender)
         if (!m.size) this.reactions.delete(targetId)
         this.emit({
           type: 'reaction',
-          jid: normalizeJid(key.remoteJid || ''),
+          jid,
           targetId,
           reactions: [...m.entries()].map(([s, e]) => ({ sender: s, emoji: e })),
         })
@@ -412,12 +510,16 @@ export class BrowserWhatsApp {
   }
 
   teardownSocket() {
+    if (this.restartTimer) {
+      clearTimeout(this.restartTimer)
+      this.restartTimer = null
+    }
     try { this.sock?.ev?.removeAllListeners?.() } catch {}
     try { this.sock?.end?.(undefined) } catch {}
     this.sock = null
   }
 
-  scheduleReconnect(delayMs = 3000) {
+  scheduleReconnect(delayMs = 5000) {
     if (this.reconnectTimer || this.stopping) return
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null
@@ -425,10 +527,30 @@ export class BrowserWhatsApp {
     }, delayMs)
   }
 
+  // Restart the current connection after a delay (used after a fresh
+  // pairing / isNewLogin, as alexa-v3 does): flush creds writes, drop
+  // the socket, and reconnect with creds re-read from storage. A close
+  // arriving first cancels this via teardownSocket().
+  scheduleRestart(delayMs = 5000) {
+    if (this.restartTimer || this.stopping) return
+    this.restartTimer = setTimeout(() => {
+      this.restartTimer = null
+      ;(async () => {
+        try { await this.auth?.flushWrites?.() } catch {}
+        this.teardownSocket()
+        this.connect()
+      })()
+    }, delayMs)
+  }
+
   reconnectNow() {
     this.stopping = false
     clearTimeout(this.reconnectTimer)
     this.reconnectTimer = null
+    if (this.restartTimer) {
+      clearTimeout(this.restartTimer)
+      this.restartTimer = null
+    }
     if (this.state.connection === 'open') return
     this.teardownSocket()
     this.connect()
@@ -567,7 +689,6 @@ export class BrowserWhatsApp {
   }
 
   async sendMedia(jid, { kind, buffer: rawBuffer, fileName, mimetype, caption, ptt }) {
-    const sock = this.requireOpen()
     const buffer = Buffer.isBuffer(rawBuffer) ? rawBuffer : Buffer.from(rawBuffer)
     let content
     switch (kind) {
@@ -588,7 +709,7 @@ export class BrowserWhatsApp {
         content = { document: buffer, fileName: fileName || 'file', mimetype: mimetype || 'application/octet-stream', caption: caption || undefined }
         break
     }
-    const sent = await sock.sendMessage(normalizeJid(jid), content)
+    const sent = await this.requireOpen().sendMessage(normalizeJid(jid), content)
     return this.normalize(sent)
   }
 
